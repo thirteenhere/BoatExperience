@@ -5,7 +5,7 @@
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 html,body{width:100%;height:100%;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#87ceeb}
-#c{position:fixed;inset:0;display:block;touch-action:none}
+#c{position:fixed;inset:0;width:100%!important;height:100%!important;display:block;touch-action:none}
 .pill{position:fixed;z-index:10;background:rgba(10,25,40,.55);color:#fff;border:1px solid rgba(255,255,255,.35);
  border-radius:999px;padding:7px 14px;font-size:13px;backdrop-filter:blur(6px)}
 #sig{top:calc(10px + env(safe-area-inset-top));right:10px;font-weight:600}
@@ -35,24 +35,64 @@ html,body{width:100%;height:100%;overflow:hidden;font-family:system-ui,-apple-sy
 <div class="pad" id="padL"><button id="leftBtn">◀</button><button id="rightBtn">▶</button></div>
 <div class="pad" id="padR"><button id="sailBtn">⛵<br>SAIL</button></div>
 
-<script type="importmap">{"imports":{"three":"./three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"./three.module.js","three/addons/":"./addons/"}}</script>
 <script type="module">
 import * as THREE from 'three';
+import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
+import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
+import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {OutputPass} from 'three/addons/postprocessing/OutputPass.js';
 const canvas=document.getElementById('c');
-const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
 renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.12;
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
 const scene=new THREE.Scene();
 scene.fog=new THREE.Fog(0xa8d8f0,90,340);
 const camera=new THREE.PerspectiveCamera(55,1,0.1,800);
-function resize(){renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix()}
+let composer=null,bloomPass=null;
+try{composer=new EffectComposer(renderer);
+ composer.addPass(new RenderPass(scene,camera));
+ bloomPass=new UnrealBloomPass(new THREE.Vector2(innerWidth,innerHeight),0.35,0.7,0.85);
+ composer.addPass(bloomPass);composer.addPass(new OutputPass());}catch(e){composer=null}
+function resize(){renderer.setSize(innerWidth,innerHeight);
+ if(composer){composer.setPixelRatio(renderer.getPixelRatio());composer.setSize(innerWidth,innerHeight)}
+ camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix()}
 addEventListener('resize',resize);resize();
+// adaptive quality: drop pixel ratio if fps low
+let fpsAcc=0,fpsN=0,fpsT=0;
+function adaptQuality(dt){fpsAcc+=dt;fpsN++;fpsT+=dt;
+ if(fpsT>3){const avg=fpsAcc/fpsN;fpsAcc=0;fpsN=0;fpsT=0;
+  const pr=renderer.getPixelRatio();
+  if(avg>0.026&&pr>1){const np=Math.max(1,pr-0.5);renderer.setPixelRatio(np);
+   if(composer)composer.setPixelRatio(np);resize()}}}
 
 const hemi=new THREE.HemisphereLight(0xcfeaff,0x3a6a8a,1.15);scene.add(hemi);
-const sunLight=new THREE.DirectionalLight(0xfff2d8,1.6);sunLight.position.set(60,80,30);scene.add(sunLight);
+const sunLight=new THREE.DirectionalLight(0xfff2d8,1.6);sunLight.position.set(60,80,30);
+sunLight.castShadow=true;sunLight.shadow.mapSize.set(2048,2048);
+Object.assign(sunLight.shadow.camera,{left:-42,right:42,top:42,bottom:-42,near:5,far:320});
+sunLight.shadow.bias=-0.0004;sunLight.shadow.normalBias=0.6;sunLight.shadow.radius=4;
+scene.add(sunLight);scene.add(sunLight.target);
 const sunBall=new THREE.Mesh(new THREE.SphereGeometry(9,24,24),new THREE.MeshBasicMaterial({color:0xffdf7a,fog:false}));
 scene.add(sunBall);
 const moonBall=new THREE.Mesh(new THREE.SphereGeometry(6,24,24),new THREE.MeshBasicMaterial({color:0xf4f6ff,fog:false}));
 moonBall.visible=false;scene.add(moonBall);
+// gradient sky dome with sun glow (gfx v2)
+const skyUniforms={uZenith:{value:new THREE.Color(0x2e7fd9)},uHorizon:{value:new THREE.Color(0xbfe6f7)},
+ uSunDir:{value:new THREE.Vector3(0.5,0.7,0.3)},uSunCol:{value:new THREE.Color(0xfff2d8)},uGlow:{value:0.55}};
+const skyDome=new THREE.Mesh(new THREE.SphereGeometry(390,32,18),new THREE.ShaderMaterial({
+ uniforms:skyUniforms,side:THREE.BackSide,depthWrite:false,depthTest:false,fog:false,
+ vertexShader:`varying vec3 vDir;void main(){vDir=normalize(position);
+  vec4 mv=modelViewMatrix*vec4(position,1.0);gl_Position=projectionMatrix*mv;gl_Position.z=gl_Position.w;}`,
+ fragmentShader:`uniform vec3 uZenith;uniform vec3 uHorizon;uniform vec3 uSunDir;uniform vec3 uSunCol;uniform float uGlow;
+  varying vec3 vDir;
+  void main(){float h=clamp(vDir.y,0.0,1.0);
+   vec3 col=mix(uHorizon,uZenith,pow(h,0.42));
+   float s=max(dot(normalize(vDir),normalize(uSunDir)),0.0);
+   col+=uSunCol*(pow(s,220.0)*1.4+pow(s,18.0)*uGlow+pow(s,4.0)*uGlow*0.35);
+   gl_FragColor=vec4(col,1.0);}`}));
+skyDome.renderOrder=-10;skyDome.frustumCulled=false;scene.add(skyDome);
 
 // stars
 const starGeo=new THREE.BufferGeometry();const sp=[];
@@ -64,7 +104,8 @@ scene.add(stars);
 
 // ---- water: displaced plane with flow-ish vertex waves + sparkle shader tint
 const waterUniforms={uTime:{value:0},uDeep:{value:new THREE.Color(0x146b9e)},uShallow:{value:new THREE.Color(0x3fb6d9)},
- uSunDir:{value:new THREE.Vector3(0.5,0.7,0.3)}};
+ uSunDir:{value:new THREE.Vector3(0.5,0.7,0.3)},uSkyCol:{value:new THREE.Color(0xbfe6f7)},
+ uSunCol:{value:new THREE.Color(0xfff2d8)},uFogCol:{value:new THREE.Color(0xa8d8f0)}};
 const water=new THREE.Mesh(new THREE.PlaneGeometry(700,700,90,90),new THREE.ShaderMaterial({
  uniforms:waterUniforms,transparent:true,
  vertexShader:`uniform float uTime;varying vec3 vW;varying float vH;
@@ -74,15 +115,32 @@ const water=new THREE.Mesh(new THREE.PlaneGeometry(700,700,90,90),new THREE.Shad
    float h=wave(wp.xz);pos.z+=h;vH=h;wp=modelMatrix*vec4(pos,1.0);vW=wp.xyz;
    gl_Position=projectionMatrix*viewMatrix*wp;}`,
  fragmentShader:`uniform vec3 uDeep;uniform vec3 uShallow;uniform float uTime;uniform vec3 uSunDir;
+  uniform vec3 uSkyCol;uniform vec3 uSunCol;uniform vec3 uFogCol;
   varying vec3 vW;varying float vH;
+  float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+  float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);
+   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
   void main(){float m=smoothstep(-0.7,0.9,vH);
    vec3 col=mix(uDeep,uShallow,m);
-   float sp=sin(vW.x*1.35+sin(vW.z*0.7)*2.0+uTime*1.6)*sin(vW.z*1.5+sin(vW.x*0.6)*2.0-uTime*1.2);
-   col+=smoothstep(0.93,1.0,sp)*0.28;
-   float foam=smoothstep(0.78,0.98,vH);col=mix(col,vec3(1.0),foam*0.45);
+   // detail normals from two scrolling noise layers
+   vec2 p1=vW.xz*0.55+vec2(uTime*0.55,uTime*0.3);
+   vec2 p2=vW.xz*1.7-vec2(uTime*0.8,uTime*0.45);
+   float e=0.35;
+   float hx=noise(p1+vec2(e,0.0))-noise(p1-vec2(e,0.0))+0.6*(noise(p2+vec2(e,0.0))-noise(p2-vec2(e,0.0)));
+   float hz=noise(p1+vec2(0.0,e))-noise(p1-vec2(0.0,e))+0.6*(noise(p2+vec2(0.0,e))-noise(p2-vec2(0.0,e)));
+   vec3 N=normalize(vec3(-hx*0.85,1.0,-hz*0.85));
+   vec3 V=normalize(cameraPosition-vW);
+   float fres=pow(1.0-max(dot(N,V),0.0),3.0);
+   col=mix(col,uSkyCol,0.06+fres*0.45);
+   vec3 H=normalize(normalize(uSunDir)+V);
+   float spec=pow(max(dot(N,H),0.0),240.0);
+   float glitter=pow(max(dot(N,H),0.0),60.0)*smoothstep(0.55,0.95,noise(vW.xz*3.1+uTime*1.4));
+   col+=uSunCol*(spec*1.6+glitter*0.55);
+   float foam=smoothstep(0.8,0.99,vH)*smoothstep(0.4,0.75,noise(vW.xz*1.3-uTime*0.5));
+   col=mix(col,vec3(1.0),foam*0.5);
    float d=distance(cameraPosition,vW);
-   col=mix(col,vec3(0.66,0.85,0.94),smoothstep(90.0,340.0,d)*0.75);
-   gl_FragColor=vec4(col,0.94);}`}));
+   col=mix(col,uFogCol,smoothstep(90.0,340.0,d)*0.8);
+   gl_FragColor=vec4(col,0.96);}`}));
 water.rotation.x=-Math.PI/2;scene.add(water);
 function waveH(x,z,t){return Math.sin(x*0.16+t*1.1)*0.32+Math.sin(z*0.21-t*0.8)*0.26+Math.sin((x+z)*0.07+t*0.5)*0.4}
 
@@ -125,6 +183,10 @@ function island(x,z,r,h,withLight){
   beam.rotation.z=Math.PI/2;beam.position.x=21;const beamPivot=new THREE.Group();
   beamPivot.position.set(0,6.8,0);beamPivot.add(beam);lh.add(beamPivot);
   lh.userData.beam=beam;lh.userData.pivot=beamPivot;g.userData.lh=lh;g.add(lh);}
+ const foamRing=new THREE.Mesh(new THREE.RingGeometry(r*1.08,r*1.42,36),
+  new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0.4,depthWrite:false}));
+ foamRing.rotation.x=-Math.PI/2;foamRing.position.y=0.16;g.add(foamRing);
+ g.traverse(o=>{if(o.isMesh&&o!==foamRing){o.castShadow=true;o.receiveShadow=true}});
  scene.add(g);colliders.push({x,z,r:r*1.18});return g;
 }
 const lhIsland=island(-52,-70,17,9,true);
@@ -197,6 +259,7 @@ const hat=cyl(0.46,0.5,0.22,0xffb03a,0,0.48,0);head.add(hat);
 head.add(cyl(0.62,0.62,0.06,0xffb03a,0,0.38,0));           // hat brim
 // character faces +z, same as boat bow
 
+boat.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true}});
 // wake foam trail
 const WAKE=90,wakePos=new Float32Array(WAKE*3),wakeLife=new Float32Array(WAKE);
 const wakeGeo=new THREE.BufferGeometry();
@@ -207,9 +270,9 @@ let wakeIdx=0,wakeTimer=0;
 
 // ---- time of day presets
 const PRESETS={
- day:{sky:0x87ceeb,fog:0xa8d8f0,hemi:1.15,sun:1.6,sunCol:0xfff2d8,sunPos:[70,95,35],deep:0x146b9e,shal:0x3fb6d9,stars:0,beam:0,lant:0,cloud:0xffffff},
- sunset:{sky:0xf7a56b,fog:0xf2b183,hemi:0.75,sun:1.25,sunCol:0xff9a4d,sunPos:[-95,16,20],deep:0x1c4e7d,shal:0x4d9ec4,stars:0.25,beam:0.16,lant:6,cloud:0xffd9c2},
- night:{sky:0x0d1b33,fog:0x16283f,hemi:0.38,sun:0.35,sunCol:0xbdd4ff,sunPos:[-50,80,-40],deep:0x0a2e4d,shal:0x17567e,stars:0.95,beam:0.30,lant:11,cloud:0x8fa3bd}};
+ day:{zen:0x0a4da6,hor:0x6fb9e6,bloom:0.32,glow:0.5,sky:0x87ceeb,fog:0xa8d8f0,hemi:1.15,sun:1.6,sunCol:0xfff2d8,sunPos:[70,95,35],deep:0x084a7d,shal:0x1d8ab8,stars:0,beam:0,lant:0,cloud:0xffffff},
+ sunset:{zen:0x2c3a75,hor:0xff8f4d,bloom:0.55,glow:0.95,sky:0xf7a56b,fog:0xf2b183,hemi:0.75,sun:1.25,sunCol:0xff9a4d,sunPos:[-95,16,20],deep:0x1c4e7d,shal:0x4d9ec4,stars:0.25,beam:0.16,lant:6,cloud:0xffd9c2},
+ night:{zen:0x050d1f,hor:0x1c3350,bloom:0.7,glow:0.25,sky:0x0d1b33,fog:0x16283f,hemi:0.38,sun:0.35,sunCol:0xbdd4ff,sunPos:[-50,80,-40],deep:0x0a2e4d,shal:0x17567e,stars:0.95,beam:0.30,lant:11,cloud:0x8fa3bd}};
 let cur={...PRESETS.day},target=PRESETS.day;
 const lerpC=(a,b,t)=>new THREE.Color(a).lerp(new THREE.Color(b),t);
 document.querySelectorAll('#bar button').forEach(b=>b.onclick=()=>{
@@ -219,6 +282,9 @@ const q=new URLSearchParams(location.search);
 if(q.get('t')&&PRESETS[q.get('t')]){target=PRESETS[q.get('t')];cur={...target};
  document.querySelectorAll('#bar button').forEach(x=>x.classList.toggle('on',x.dataset.t===q.get('t')))}
 scene.background=new THREE.Color(cur.sky);
+skyUniforms.uZenith.value.set(cur.zen);skyUniforms.uHorizon.value.set(cur.hor);
+skyUniforms.uGlow.value=cur.glow;waterUniforms.uDeep.value.set(cur.deep);
+waterUniforms.uShallow.value.set(cur.shal);scene.fog.color.set(cur.fog);
 
 // ---- controls
 let heading=0.6,speed=0,camYaw=0.6,camPitch=0.34,camDist=17;
@@ -314,14 +380,14 @@ function animate(){
 
  // blend time-of-day
  const k=Math.min(1,dt*1.6);
- for(const key of['hemi','sun','stars','beam','lant'])cur[key]+=(target[key]-cur[key])*k;
+ for(const key of['hemi','sun','stars','beam','lant','bloom','glow'])cur[key]+=(target[key]-cur[key])*k;
  scene.background.copy(lerpC(scene.background.getHex(),target.sky,k));
  scene.fog.color.copy(lerpC(scene.fog.color.getHex(),target.fog,k));
  hemi.intensity=cur.hemi;sunLight.intensity=cur.sun;
  sunLight.color.copy(lerpC(sunLight.color.getHex(),target.sunCol,k));
  const sp=target.sunPos;
  sunLight.position.lerp(new THREE.Vector3(sp[0],sp[1],sp[2]),k);
- sunBall.position.copy(sunLight.position).normalize().multiplyScalar(330);
+ sunBall.position.set(sp[0],sp[1],sp[2]).normalize().multiplyScalar(330);
  sunBall.material.color.copy(lerpC(sunBall.material.color.getHex(),target.sunCol,k));
  moonBall.position.set(120,190,-260);moonBall.visible=target===PRESETS.night;
  sunBall.visible=target!==PRESETS.night;
@@ -331,6 +397,19 @@ function animate(){
  lanternLight.intensity=cur.lant;
  cloudMat.color.copy(lerpC(cloudMat.color.getHex(),target.cloud,k));
 
+ skyUniforms.uZenith.value.copy(lerpC(skyUniforms.uZenith.value.getHex(),target.zen,k));
+ skyUniforms.uHorizon.value.copy(lerpC(skyUniforms.uHorizon.value.getHex(),target.hor,k));
+ skyUniforms.uSunCol.value.copy(lerpC(skyUniforms.uSunCol.value.getHex(),target.sunCol,k));
+ skyUniforms.uGlow.value=cur.glow;
+ skyUniforms.uSunDir.value.set(sp[0],sp[1],sp[2]).normalize();
+ waterUniforms.uSunDir.value.set(sp[0],sp[1],sp[2]).normalize();
+ waterUniforms.uSkyCol.value.copy(skyUniforms.uHorizon.value);
+ waterUniforms.uSunCol.value.copy(skyUniforms.uSunCol.value);
+ waterUniforms.uFogCol.value.copy(scene.fog.color);
+ if(bloomPass)bloomPass.strength=cur.bloom;
+ // shadow camera follows boat
+ sunLight.target.position.copy(boatPos);
+ sunLight.position.copy(boatPos).add(new THREE.Vector3(sp[0],sp[1],sp[2]).multiplyScalar(1.6));
  // camera follows boat, drag to orbit
  if(sailing&&pointers.size===0){let diff=heading-camYaw;
   while(diff>Math.PI)diff-=Math.PI*2;while(diff<-Math.PI)diff+=Math.PI*2;
@@ -340,7 +419,7 @@ function animate(){
  const cy=2.2+Math.sin(camPitch)*camDist;
  camera.position.lerp(new THREE.Vector3(cx,Math.max(cy,2.4),cz),Math.min(1,dt*4.5));
  camera.lookAt(boatPos.x,2.6+by,boatPos.z);
- renderer.render(scene,camera);
+ adaptQuality(dt);if(composer)composer.render();else renderer.render(scene,camera);
 }
 animate();
 </script></body></html>
